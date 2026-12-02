@@ -4,3 +4,5 @@ clinic.db*
 audio/
 __pycache__/
 logs/
+obs.db*
+evals/results/

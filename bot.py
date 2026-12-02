@@ -10,6 +10,7 @@ Memory:
                 written at end of call with an LLM-generated summary.
 """
 import argparse
+import functools
 import json
 import logging
 import os
@@ -31,6 +32,8 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 import clinic
+import obs
+from safety import detect_emergency
 
 load_dotenv()
 
@@ -116,12 +119,6 @@ TRANSFER_LINE = "I'm connecting you to a member of our team now. Please stay on 
 EMERGENCY_LINE = ("This sounds like a medical emergency. Please call 108 or 112 right away, "
                   "I'm also connecting you to our staff now.")
 
-EMERGENCY_PATTERNS = re.compile(
-    r"chest pain|bleeding|blood loss|emergency|unconscious|not breathing|can'?t breathe|"
-    r"heart attack|stroke|seizure|fainted|suicid|overdose|poison|severe pain|accident|"
-    r"seene me(in)? dard|khoon|behosh",
-    re.IGNORECASE,
-)
 
 SYSTEM_PROMPT = """You are Asha, the friendly phone receptionist for CareFirst Clinic. You are on a live voice call.
 
@@ -163,21 +160,41 @@ Be under 120 words, plain text.
 # ---------------------------------------------------------------- model
 
 def build_llm(provider: str | None = None):
+    """Process-wide LLM client per (provider, model): its HTTP connection pool (keep-alive) spans calls."""
     provider = provider or os.getenv("LLM_PROVIDER") or ("gemini" if os.getenv("LLM_GEMINI") else "deepseek")
     if provider == "gemini":
-        from langchain_google_genai import ChatGoogleGenerativeAI
-
         model = os.getenv("GEMINI_MODEL")
         if not model:
             raise RuntimeError("Set GEMINI_MODEL in .env, e.g. GEMINI_MODEL=gemini-3.8-flash")
-        return ChatGoogleGenerativeAI(model=model,
-                                      google_api_key=os.getenv("LLM_GEMINI"), max_retries=2, timeout=20)
-    if provider == "deepseek":
-        from langchain_deepseek import ChatDeepSeek
+    elif provider == "deepseek":
+        model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+    else:
+        raise ValueError(f"Unknown provider {provider!r}")
+    return _cached_llm(provider, model)
 
-        return ChatDeepSeek(model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"), api_key=os.getenv("LLM_DEEPSEEK"),
-                            temperature=0.2, max_retries=2, timeout=20)
-    raise ValueError(f"Unknown provider {provider!r}")
+
+@functools.cache
+def _cached_llm(provider: str, model: str):
+    if provider == "gemini":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+
+        return ChatGoogleGenerativeAI(model=model, google_api_key=os.getenv("LLM_GEMINI"), max_retries=2, timeout=20,
+                                      client_args=obs.gemini_client_args())
+    from langchain_deepseek import ChatDeepSeek
+
+    return ChatDeepSeek(model=model, api_key=os.getenv("LLM_DEEPSEEK"), temperature=0.2, max_retries=2, timeout=20,
+                        http_client=obs.openai_http_client())
+
+
+def warm_llm(provider: str | None = None) -> None:
+    """Open the LLM connection (DNS + TCP + TLS) ahead of the first call with a cheap metadata request."""
+    llm = build_llm(provider)
+    with obs.span("warmup", provider="gemini" if "Google" in type(llm).__name__ else "deepseek",
+                  model=getattr(llm, "model", None) or getattr(llm, "model_name", None)):
+        if hasattr(llm, "root_client"):
+            llm.root_client.models.list()
+        else:
+            llm.client.models.get(model=llm.model)
 
 
 _checkpointer: SqliteSaver | None = None
@@ -232,6 +249,8 @@ class CallSession:
         self.llm = build_llm(provider)
         model_name = getattr(self.llm, "model", None) or getattr(self.llm, "model_name", "?")
         self.lat = LatencyLogger(self.call_id, str(model_name).removeprefix("models/"))
+        provider_name = "gemini" if "Google" in type(self.llm).__name__ else "deepseek"
+        self.obs = obs.ObsCallback(self.call_id, provider_name, self.lat.model, lambda: self.lat.turn)
         latency_log.info(f"call={self.call_id} START | model={self.lat.model} caller_id={caller_phone or '-'}")
         if caller_phone:  # caller ID (e.g. from Twilio) -> long-term memory lookup
             self._remember_phone(caller_phone)
@@ -427,15 +446,16 @@ class CallSession:
         self.lat.turn = s.turns
         self.lat.reset_turn()
 
-        # Guardrail 1: emergency keywords -> deterministic, no LLM in the loop.
-        if EMERGENCY_PATTERNS.search(text):
+        # Guardrail 1: emergency triage (safety.py) -> deterministic, no LLM in the loop.
+        hit = detect_emergency(text)
+        if hit:
             self._transfer("medical emergency")
-            return self._finish(EMERGENCY_LINE, t0, text, "[emergency: LLM skipped]")
+            return self._finish(EMERGENCY_LINE, t0, text, f"[emergency: {hit!r}, LLM skipped]")
 
         try:
             result = self.agent.invoke({"messages": [HumanMessage(text)]},
                                        config={"configurable": {"thread_id": self.call_id},
-                                               "callbacks": [self.lat]})
+                                               "callbacks": [self.lat, self.obs]})
             last = result["messages"][-1]
             reply = last.text if isinstance(last, AIMessage) else str(last.content)
         except Exception as e:  # LLM down / rate limited -> fail safe to a human
@@ -456,6 +476,7 @@ class CallSession:
         total = (time.perf_counter() - t0) * 1000
         lat = self.lat.log_turn(total, caller, reply, note)
         self.latencies.append(lat)
+        obs.record_turn(self.call_id, lat, note)
         if self.verbose:
             print(f"  [latency] {lat}", file=sys.stderr)
         if self.state.ended:
@@ -510,7 +531,7 @@ class CallSession:
                       f"Transcript:\n{transcript}\n\nWrite at most 2 sentences of notes about this caller for future "
                       f"calls (who they are, which doctor, what they booked or changed, preferences). Merge with the previous "
                       f"notes and keep any bookings that are still active. Plain text.")
-            notes = self.llm.invoke(prompt, config={"callbacks": [self.lat],
+            notes = self.llm.invoke(prompt, config={"callbacks": [self.lat, self.obs],
                                                     "metadata": {"purpose": "memory"}}).text.strip()
         except Exception as e:
             print(f"[warn] memory summary failed: {e!r}", file=sys.stderr)

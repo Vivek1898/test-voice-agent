@@ -5,23 +5,29 @@ Run:  uvicorn server:app --reload
   POST /calls/{id}/turn        JSON {"text": "..."}  or multipart file field "audio"  -> reply (+ audio_url)
   GET  /calls/{id}/summary     -> JSON call summary
   GET  /audio/{file}           -> generated mp3
+  GET  /dashboard              -> observability dashboard (obs.db)
+  GET  /metrics/summary?window=1h, /metrics/calls/{id}  -> dashboard JSON
   POST /twilio/voice           -> TwiML entry point for a real phone number (set PUBLIC_BASE_URL)
 """
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 from dotenv import load_dotenv
 from elevenlabs.client import ElevenLabs
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
-from bot import GREETING, CallSession, _short, latency_log
+import obs
+from bot import GREETING, CallSession, _short, latency_log, warm_llm
 
 load_dotenv()
 
@@ -37,7 +43,7 @@ _eleven: ElevenLabs | None = None
 def eleven() -> ElevenLabs:
     global _eleven
     if _eleven is None:
-        _eleven = ElevenLabs(api_key=os.getenv("TTS_ELEVEN_LABS"))
+        _eleven = ElevenLabs(api_key=os.getenv("TTS_ELEVEN_LABS"), httpx_client=obs.httpx_client("elevenlabs"))
     return _eleven
 
 
@@ -46,8 +52,10 @@ def eleven() -> ElevenLabs:
 def tts(text: str) -> bytes:
     t0 = time.perf_counter()
     try:
-        audio = b"".join(eleven().text_to_speech.convert(VOICE_ID, text=text, model_id=TTS_MODEL,
-                                                         output_format="mp3_44100_128"))
+        with obs.span("tts", provider="elevenlabs", model=TTS_MODEL) as sp:
+            audio = b"".join(eleven().text_to_speech.convert(VOICE_ID, text=text, model_id=TTS_MODEL,
+                                                             output_format="mp3_44100_128"))
+            sp.fields["bytes_in"] = len(audio)
     except Exception as e:
         latency_log.info(f"API  ElevenLabs TTS | {(time.perf_counter() - t0) * 1000:7.0f} ms | ERROR {e!r}")
         raise
@@ -70,7 +78,9 @@ def tts_file(text: str) -> str | None:
 def stt(audio: bytes, filename: str = "audio.wav") -> str:
     t0 = time.perf_counter()
     try:
-        text = (eleven().speech_to_text.convert(model_id=STT_MODEL, file=(filename, audio)).text or "").strip()
+        with obs.span("stt", provider="elevenlabs", model=STT_MODEL) as sp:
+            sp.fields["bytes_out"] = len(audio)
+            text = (eleven().speech_to_text.convert(model_id=STT_MODEL, file=(filename, audio)).text or "").strip()
     except Exception as e:
         latency_log.info(f"API  ElevenLabs STT | {(time.perf_counter() - t0) * 1000:7.0f} ms | ERROR {e!r}")
         raise
@@ -92,7 +102,24 @@ def play(text: str) -> None:
 
 # ---------------------------------------------------------------- HTTP call API
 
-app = FastAPI(title="Asha - CareFirst Clinic voice agent")
+def _prewarm() -> None:
+    """Open the LLM and ElevenLabs connections (DNS + TCP + TLS) so the first caller doesn't pay for it."""
+    try:
+        warm_llm()
+        with obs.span("warmup", provider="elevenlabs"):
+            eleven().models.list()
+    except Exception as e:
+        print(f"[warn] prewarm failed: {e!r}")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    if os.getenv("ASHA_PREWARM", "1") != "0":
+        threading.Thread(target=_prewarm, name="prewarm", daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Asha - CareFirst Clinic voice agent", lifespan=lifespan)
 sessions: dict[str, CallSession] = {}
 
 
@@ -106,7 +133,7 @@ async def log_requests(request: Request, call_next):
         status = response.status_code
         return response
     finally:
-        if not request.url.path.startswith("/audio/"):
+        if not request.url.path.startswith(("/audio/", "/metrics/", "/dashboard")):
             latency_log.info(f"HTTP {request.method} {request.url.path} | {(time.perf_counter() - t0) * 1000:7.0f} ms "
                              f"| status={status}")
 
@@ -127,7 +154,8 @@ def _session(call_id: str) -> CallSession:
 def start_call(body: StartCall):
     call = CallSession(provider=body.provider, caller_phone=body.caller_phone)
     sessions[call.call_id] = call
-    audio = tts_file(GREETING) if body.tts else None
+    with obs.scope(call.call_id, 0):
+        audio = tts_file(GREETING) if body.tts else None
     return {"call_id": call.call_id, "text": GREETING, "audio_url": audio and f"/audio/{audio}"}
 
 
@@ -140,7 +168,12 @@ async def turn(call_id: str, request: Request):
         upload = form.get("audio")
         if upload is None:
             raise HTTPException(400, "multipart request needs an 'audio' file field")
-        transcript = stt(await upload.read(), upload.filename or "audio.wav")
+        audio_bytes = await upload.read()
+
+        def _stt():
+            with obs.scope(call_id, call.state.turns + 1):
+                return stt(audio_bytes, upload.filename or "audio.wav")
+        transcript = await run_in_threadpool(_stt)  # blocking SDK call off the event loop
         text = transcript
         want_tts = form.get("tts", "true") != "false"
     else:
@@ -149,8 +182,12 @@ async def turn(call_id: str, request: Request):
     if not text:
         raise HTTPException(400, "Empty caller turn")
 
-    reply = call.handle(text)
-    audio = tts_file(reply.text) if want_tts and reply.text else None
+    def _respond():  # LLM + TTS are blocking: run in a worker thread so other calls keep flowing
+        r = call.handle(text)
+        with obs.scope(call_id, call.state.turns):
+            a = tts_file(r.text) if want_tts and r.text else None
+        return r, a
+    reply, audio = await run_in_threadpool(_respond)
     return {"caller_text": text, "transcribed": transcript is not None, "text": reply.text,
             "audio_url": audio and f"/audio/{audio}", "ended": reply.ended, "summary": reply.summary,
             "latency": reply.latency}
@@ -165,6 +202,21 @@ def end_call(call_id: str):
 def summary(call_id: str):
     call = _session(call_id)
     return {"summary": call.summary, "state": call.state.__dict__, "latencies": call.latencies}
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard():
+    return obs.DASHBOARD_HTML
+
+
+@app.get("/metrics/summary")
+def metrics_summary(window: str = "1h"):
+    return obs.summary(window)
+
+
+@app.get("/metrics/calls/{call_id}")
+def metrics_call(call_id: str):
+    return {"call_id": call_id, "events": obs.call_events(call_id)}
 
 
 @app.get("/audio/{name}")
@@ -195,7 +247,8 @@ async def twilio_voice(request: Request):
     form = await request.form()
     sid = form.get("CallSid", uuid.uuid4().hex)
     sessions[sid] = CallSession(caller_phone=form.get("From"))
-    return _twiml(GREETING, sid, hangup=False)
+    with obs.scope(sessions[sid].call_id, 0):
+        return _twiml(GREETING, sid, hangup=False)
 
 
 @app.post("/twilio/gather")
@@ -207,4 +260,5 @@ async def twilio_gather(request: Request):
         return _twiml("Sorry, this call has expired. Please call again.", sid, hangup=True)
     speech = (form.get("SpeechResult") or "").strip()
     reply = call.handle(speech or "(silence)")
-    return _twiml(reply.text, sid, hangup=reply.ended)
+    with obs.scope(call.call_id, call.state.turns):
+        return _twiml(reply.text, sid, hangup=reply.ended)

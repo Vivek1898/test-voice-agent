@@ -185,10 +185,41 @@ Example:
 
 ---
 
-## 6. Reset and maintenance
+## 6. Observability
+
+`obs.py` records every outbound API request and every LLM, tool, TTS, STT and turn event in a separate SQLite file, `obs.db`. It is kept apart from `clinic.db` so the two don't compete for locks. Writes go through a background thread and never fail a call. Digits in stored error text are masked.
+
+```bash
+uvicorn server:app --port 8000
+open http://localhost:8000/dashboard             # refreshes every 10 s, follows the light/dark theme
+curl -s 'localhost:8000/metrics/summary?window=1h'   # the same data as JSON (window: 15m, 1h, 6h, 24h, 7d)
+curl -s localhost:8000/metrics/calls/<call_id>       # one call's events
+sqlite3 obs.db "select kind, provider, purpose, status, ttfb_ms, total_ms, connection_reused from events order by id desc limit 20"
+```
+
+CLI calls (`python bot.py`) are recorded too. Start the server to see them on the dashboard.
+
+How it works: the Gemini, DeepSeek and ElevenLabs SDKs each get an httpx client built by `obs.py`. That client turns on httpcore's `trace` extension, so every HTTP request is split into network phases. The LLM client is one cached instance per (provider, model) for the whole process, and idle connections are kept for `HTTP_KEEPALIVE_S` seconds (default 90; httpx's default is 5). The server pre-warms the LLM and ElevenLabs connections at startup (set `ASHA_PREWARM=0` to turn this off).
+
+| Panel | Meaning |
+|---|---|
+| Tiles | Calls, overall error rate, turn p50/p95, LLM p50, connection-reuse rate and HTTP request count for the selected window |
+| Error rate over time | % of events with `status=error`, by `kind/provider`. Errors include HTTP 4xx/5xx (even when the SDK retried and recovered), LLM, TTS and STT exceptions, and tools that returned `ok:false` (`error_type=tool_result`; a tool crash is `exception`) |
+| Latency p50 / p95 by kind | `total_ms` for turn, llm, tool, tts, stt and raw http requests |
+| Where the time goes | Average time per successful LLM, TTS or STT op, split into `dns`, `connect` and `tls` (new connections only), `send` (upload), `ttfb` (waiting for the server, i.e. model inference or synthesis), `download` (response body; for TTS this includes streamed synthesis) and `app` (SDK work, retries and backoff outside HTTP) |
+| Connection reuse | Share of HTTP requests sent on an already-open (keep-alive) connection, per provider, plus the setup cost (DNS + TCP + TLS) when a new connection is opened |
+| Call waterfall | Timeline of the selected call: turns, LLM calls, tools, TTS, STT and each HTTP request. A hollow HTTP bar means a new connection was opened; red means an error |
+| Recent errors | The last 50 error events with call, turn, kind, type, HTTP status and masked message |
+
+DNS time is measured with a `getaddrinfo` call made just before httpcore opens a new connection. That call warms the OS resolver cache, so the `connect` figure is close to pure TCP time.
+
+---
+
+## 7. Reset and maintenance
 
 ```bash
 rm -f clinic.db && rm -rf audio logs     # fresh seed data, next booking ID is CF-1042 again
+rm -f obs.db*                            # clear observability history
 sqlite3 clinic.db "select * from appointments where status='booked'"
 sqlite3 clinic.db "select phone, name, summary from caller_memory"
 sqlite3 clinic.db "select call_id, summary_json from calls"
@@ -196,7 +227,7 @@ sqlite3 clinic.db "select call_id, summary_json from calls"
 
 ---
 
-## 7. Test scenarios
+## 8. Test scenarios
 
 | # | Say | Expected |
 |---|---|---|
@@ -212,14 +243,16 @@ sqlite3 clinic.db "select call_id, summary_json from calls"
 
 ---
 
-## 8. Project layout
+## 9. Project layout
 
 ```
 clinic.py         SQLite schema + seed, validators, tool logic (no LLM)
 bot.py            LangChain agent, prompt, memory, guardrails, latency logging, terminal call
-server.py         FastAPI + ElevenLabs STT/TTS + Twilio webhooks
+server.py         FastAPI + ElevenLabs STT/TTS + Twilio webhooks + /dashboard
+obs.py            HTTP phase tracing, event store (obs.db), metrics API, dashboard page
 SPEC.md           design spec and plan
 clinic.db         created automatically on first run
 logs/latency.log  created automatically
+obs.db            observability events, created automatically
 audio/            generated TTS mp3s
 ```

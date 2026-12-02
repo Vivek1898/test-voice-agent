@@ -37,13 +37,14 @@ SEED_BOOKINGS = [
     ("CF-1004", "Meera Nair", "9001122334", "Dr. Iyer", "2026-12-03", "10:00"),
 ]
 
-DOCTOR_ALIASES = {
-    "mehta": "Dr. Mehta", "general": "Dr. Mehta", "physician": "Dr. Mehta", "gp": "Dr. Mehta",
-    "fever": "Dr. Mehta", "family": "Dr. Mehta",
-    "rao": "Dr. Rao", "derma": "Dr. Rao", "skin": "Dr. Rao", "dermatologist": "Dr. Rao",
-    "iyer": "Dr. Iyer", "pediatric": "Dr. Iyer", "paediatric": "Dr. Iyer", "child": "Dr. Iyer",
-    "kid": "Dr. Iyer", "baby": "Dr. Iyer", "pediatrician": "Dr. Iyer",
-}
+# Whole-word patterns (regex) -> doctor. Word boundaries stop 'kidney' matching 'kid' (BUG-01).
+DOCTOR_PATTERNS = [(re.compile(p), name) for p, name in [
+    (r"\bmehta\b", "Dr. Mehta"), (r"\bgeneral\b", "Dr. Mehta"), (r"\bphysician\b", "Dr. Mehta"),
+    (r"\bgp\b", "Dr. Mehta"), (r"\bfamily doctor\b", "Dr. Mehta"), (r"\bfever\b", "Dr. Mehta"),
+    (r"\brao\b", "Dr. Rao"), (r"\bderma\w*", "Dr. Rao"), (r"\bskin\b", "Dr. Rao"),
+    (r"\biyer\b", "Dr. Iyer"), (r"\bpa?ediatric\w*", "Dr. Iyer"), (r"\bchild(ren)?\b", "Dr. Iyer"),
+    (r"\bkids?\b", "Dr. Iyer"), (r"\bbab(y|ies)\b", "Dr. Iyer"), (r"\binfant\b", "Dr. Iyer"),
+]]
 
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
@@ -51,8 +52,15 @@ WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", 
 # ---------------------------------------------------------------- database
 
 def db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)  # wait on concurrent writers instead of failing fast
     conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _write_txn() -> sqlite3.Connection:
+    """Connection in autocommit mode; caller issues BEGIN IMMEDIATE to take the write lock up front."""
+    conn = db()
+    conn.isolation_level = None
     return conn
 
 
@@ -73,6 +81,9 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS caller_memory(
                 phone TEXT PRIMARY KEY, name TEXT, preferred_doctor TEXT, last_booking_id TEXT,
                 summary TEXT, updated_at TEXT);
+            -- BUG-04: at most one active booking per doctor slot, enforced by the database
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_active_slot
+                ON appointments(doctor, date, time) WHERE status = 'booked';
             """
         )
         conn.executemany("INSERT OR IGNORE INTO doctors VALUES (?,?,?,?,?,?)", DOCTORS)
@@ -113,12 +124,28 @@ def normalize_phone(raw: str) -> str | None:
     return digits if re.fullmatch(r"[6-9]\d{9}", digits) else None
 
 
+NEGATIONS = re.compile(r"\b(not|no|don'?t|dont|never|instead of|other than|except|rather than)\b")
+
+
 def resolve_doctor(raw: str) -> str | None:
+    """Map free text to one doctor. Whole-word alias matches only (BUG-01: 'kidney' must not hit 'kid'),
+    skipping aliases negated within the preceding 3 words (BUG-02). Ambiguous -> None."""
     text = (raw or "").lower()
-    for key, name in DOCTOR_ALIASES.items():
-        if key in text:
-            return name
-    return None
+    hits: list[tuple[int, str]] = []
+    for pattern, name in DOCTOR_PATTERNS:
+        for m in pattern.finditer(text):
+            preceding = " ".join(text[: m.start()].split()[-3:])
+            if not NEGATIONS.search(preceding):
+                hits.append((m.start(), name))
+    names = {name for _, name in hits}
+    return names.pop() if len(names) == 1 else None
+
+
+def normalize_booking_id(raw: str) -> str:
+    """'CF 1001', 'c f 1 0 0 1', 'cf-1001', '1001' -> 'CF-1001'."""
+    compact = re.sub(r"[\s\-_.]", "", (raw or "").upper())
+    digits = re.sub(r"^CF", "", compact)
+    return f"CF-{digits}" if digits.isdigit() else compact
 
 
 def parse_date(raw: str) -> date | None:
@@ -131,6 +158,10 @@ def parse_date(raw: str) -> date | None:
 def parse_time(raw: str) -> str | None:
     """Accept 'HH:MM' (24h) or '10:30 am' style; return 'HH:MM'."""
     text = (raw or "").strip().lower().replace(".", "")
+    if text in ("noon", "12 noon", "midday"):
+        return "12:00"
+    if re.fullmatch(r"\d{1,2}", text) and int(text) < 24:  # BUG-18: bare hour, 24h; doctor hours disambiguate
+        return f"{int(text):02d}:00"
     for fmt in ("%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p"):
         try:
             return datetime.strptime(text, fmt).strftime("%H:%M")
@@ -195,6 +226,9 @@ def nearest_free(doctor: str, d: date, time: str | None, limit: int = 3) -> list
     return results[:limit]
 
 
+NO_SLOTS_NOTE = "No free slots in the next two weeks. Do not suggest any time; offer to transfer to staff."
+
+
 def _speakable(slots: list[str]) -> list[str]:
     out = []
     for s in slots:
@@ -206,6 +240,13 @@ def _speakable(slots: list[str]) -> list[str]:
 # ---------------------------------------------------------------- tools
 
 def check_availability(doctor: str, date_str: str, time_str: str) -> dict:
+    result = _check_availability(doctor, date_str, time_str)
+    if "alternatives" in result and not result["alternatives"]:  # BUG-17: never leave the LLM to improvise
+        result["note"] = NO_SLOTS_NOTE
+    return result
+
+
+def _check_availability(doctor: str, date_str: str, time_str: str) -> dict:
     name = resolve_doctor(doctor)
     if not name:
         return {"ok": False, "error": "Unknown doctor. We have Dr. Mehta, Dr. Rao and Dr. Iyer."}
@@ -244,6 +285,25 @@ def check_availability(doctor: str, date_str: str, time_str: str) -> dict:
             "spoken": _speakable([f"{d_valid.isoformat()} {t}"])[0]}
 
 
+def _slot_taken(check: dict) -> dict:
+    alts = nearest_free(check["doctor"], parse_date(check["date"]), check["time"])
+    return {"ok": False, "available": False, "error": "Sorry, that slot was just taken.",
+            "alternatives": alts, "alternatives_spoken": _speakable(alts)}
+
+
+def _insert_booking(conn: sqlite3.Connection, patient_name: str, phone: str, check: dict) -> str:
+    """Insert inside an open write transaction. MAX()+1 is safe because BEGIN IMMEDIATE serialises writers (BUG-05);
+    the partial unique index rejects a double-booked slot (BUG-04)."""
+    booking_id = _next_booking_id(conn)
+    conn.execute(
+        "INSERT INTO appointments(booking_id, patient_name, phone, doctor, date, time, created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (booking_id, patient_name.strip(), phone, check["doctor"], check["date"], check["time"],
+         datetime.now().isoformat(timespec="seconds")),
+    )
+    return booking_id
+
+
 def book_appointment(patient_name: str, phone: str, doctor: str, date_str: str, time_str: str) -> dict:
     p = normalize_phone(phone)
     if not p:
@@ -253,14 +313,16 @@ def book_appointment(patient_name: str, phone: str, doctor: str, date_str: str, 
     check = check_availability(doctor, date_str, time_str)  # never trust the LLM to have checked
     if not check.get("available"):
         return {**check, "ok": False, "error": check.get("error") or check.get("reason")}
-    with db() as conn:
-        booking_id = _next_booking_id(conn)
-        conn.execute(
-            "INSERT INTO appointments(booking_id, patient_name, phone, doctor, date, time, created_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (booking_id, patient_name.strip(), p, check["doctor"], check["date"], check["time"],
-             datetime.now().isoformat(timespec="seconds")),
-        )
+    conn = _write_txn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        booking_id = _insert_booking(conn, patient_name, p, check)
+        conn.execute("COMMIT")
+    except sqlite3.IntegrityError:
+        conn.execute("ROLLBACK")
+        return _slot_taken(check)
+    finally:
+        conn.close()
     return {"ok": True, "booking_id": booking_id, "doctor": check["doctor"], "date": check["date"],
             "time": check["time"], "spoken": check["spoken"]}
 
@@ -280,9 +342,7 @@ def find_bookings(phone: str) -> dict:
 
 def cancel_appointment(booking_id: str, phone: str) -> dict:
     p = normalize_phone(phone)
-    bid = (booking_id or "").strip().upper().replace(" ", "")
-    if not bid.startswith("CF-") and bid.startswith("CF"):
-        bid = "CF-" + bid[2:]
+    bid = normalize_booking_id(booking_id)
     with db() as conn:
         row = conn.execute("SELECT * FROM appointments WHERE booking_id = ?", (bid,)).fetchone()
         if not row or row["status"] != "booked":
@@ -295,19 +355,39 @@ def cancel_appointment(booking_id: str, phone: str) -> dict:
 
 
 def reschedule_appointment(booking_id: str, phone: str, date_str: str, time_str: str) -> dict:
-    found = find_bookings(phone)
-    if not found["ok"]:
-        return found
-    bid = (booking_id or "").strip().upper()
-    old = next((b for b in found["bookings"] if b["booking_id"] == bid), None)
+    """Cancel + rebook in ONE transaction: if the new slot can't be taken, the original booking stays (BUG-06)."""
+    p = normalize_phone(phone)
+    if not p:
+        return {"ok": False, "error": "The phone number must be a valid 10 digit mobile number."}
+    bid = normalize_booking_id(booking_id)  # BUG-03: accept spoken forms like 'CF 1001'
+    with db() as conn:
+        old = conn.execute("SELECT * FROM appointments WHERE booking_id = ? AND phone = ? AND status = 'booked'",
+                           (bid, p)).fetchone()
     if not old:
         return {"ok": False, "error": f"I couldn't find booking {bid} for that phone number."}
     check = check_availability(old["doctor"], date_str, time_str)
     if not check.get("available"):
         return {**check, "ok": False, "error": check.get("error") or check.get("reason")}
-    cancel_appointment(bid, phone)
-    new = book_appointment(old["patient_name"], phone, old["doctor"], date_str, time_str)
-    return {**new, "old_booking_id": bid, "patient_name": old["patient_name"]}
+    conn = _write_txn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute("UPDATE appointments SET status = 'cancelled' WHERE booking_id = ? AND status = 'booked'",
+                           (bid,))
+        if cur.rowcount != 1:  # cancelled concurrently by someone else
+            conn.execute("ROLLBACK")
+            return {"ok": False, "error": f"Booking {bid} is no longer active."}
+        new_id = _insert_booking(conn, old["patient_name"], p, check)
+        conn.execute("COMMIT")
+    except sqlite3.IntegrityError:
+        conn.execute("ROLLBACK")
+        return _slot_taken(check)
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    return {"ok": True, "booking_id": new_id, "old_booking_id": bid, "patient_name": old["patient_name"],
+            "doctor": check["doctor"], "date": check["date"], "time": check["time"], "spoken": check["spoken"]}
 
 
 # ---------------------------------------------------------------- calls + long-term memory
